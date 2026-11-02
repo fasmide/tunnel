@@ -119,6 +119,73 @@ func TestListenPrivateHTTPSDescendantsAndCarveout(t *testing.T) {
 		t.Fatal("revoked certificate accepted")
 	}
 }
+
+// The setup context only bounds listener creation. Later handshakes must still
+// be able to issue descendant certificates and renew near-expiry certificates.
+func TestPrivateIssuanceOutlivesSetup(t *testing.T) {
+	c, s, _, a, storage := privateClient(t)
+	name := "renew.alice.example.com"
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{name}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, err := a.Issue(name, csr, time.Now().Add(-6*24*time.Hour-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(privateCertificate{Key: encoded, Chain: chain})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.Put("private/cert/"+name, payload); err != nil {
+		t.Fatal(err)
+	}
+	setup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	l, err := c.ListenPrivate(setup, "alice.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	servePlainApplication(t, l)
+	edge, err := s.ListenTLS("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(a.PEM()) {
+		t.Fatal("load private CA")
+	}
+	for _, host := range []string{"alice.example.com", "new.alice.example.com", name} {
+		t.Run(host, func(t *testing.T) {
+			tr := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, ServerName: host}, DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, edge.Addr().String())
+			}}
+			defer tr.CloseIdleConnections()
+			resp, err := (&http.Client{Transport: tr, Timeout: 3 * time.Second}).Get("https://" + host + "/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || string(body) != "client-side TLS" {
+				t.Fatalf("body %s %v", body, err)
+			}
+			if host == name && bytes.Equal(resp.TLS.PeerCertificates[0].Raw, chain[0]) {
+				t.Fatal("near-expiry certificate not renewed after setup cancellation")
+			}
+		})
+	}
+}
+
 func TestPrivateDualAlgorithms(t *testing.T) {
 	c, _, _, a, storage := privateClient(t)
 	l, err := c.ListenPrivate(context.Background(), "alice.example.com")

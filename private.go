@@ -67,7 +67,8 @@ func (c *Client) ListenPrivateWithClientAuth(ctx context.Context, name string, a
 		}
 	}
 	config := &tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}
-	config.GetCertificate = manager.getCertificate(ctx, name)
+	// Issuance and renewal outlive the short-lived listener setup context.
+	config.GetCertificate = manager.getCertificate(c.ctx, name) //nolint:contextcheck // Use client lifetime, like ACME issuance.
 	applyClientAuth(config, auth)
 	return c.listen(ctx, name, "private", config)
 }
