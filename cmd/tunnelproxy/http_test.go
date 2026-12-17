@@ -2,12 +2,15 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -43,7 +46,7 @@ func TestHTTPTranslationHostAndTrustedForwarding(t *testing.T) {
 		w.Header().Set("X-End", "done")
 	}))
 	defer backend.Close()
-	proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second)
+	proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second, time.Minute)
 	defer transport.CloseIdleConnections()
 	request := httptest.NewRequest(http.MethodPost, "https://public.example.com/path?q=1", strings.NewReader("payload"))
 	request.RemoteAddr = "192.0.2.1:1234"
@@ -84,7 +87,7 @@ func TestHTTPUpgradeBidirectionalRelay(t *testing.T) {
 		_, _ = io.Copy(conn, rw)
 	}))
 	defer backend.Close()
-	proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second)
+	proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second, time.Minute)
 	defer transport.CloseIdleConnections()
 	auth, err := parseBasicAuth("user:secret")
 	if err != nil {
@@ -134,7 +137,7 @@ func TestHTTPBackendFailureReturns502(t *testing.T) {
 	}
 	address := l.Addr().String()
 	_ = l.Close()
-	proxy, transport := newHTTPProxy("tcp", []string{address}, time.Second)
+	proxy, transport := newHTTPProxy("tcp", []string{address}, time.Second, time.Minute)
 	defer transport.CloseIdleConnections()
 	result := httptest.NewRecorder()
 	proxy.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "http://public.example.com/", nil))
@@ -145,5 +148,103 @@ func TestHTTPBackendFailureReturns502(t *testing.T) {
 	_, err = transport.DialContext(context.Background(), "tcp", "attacker.invalid:80")
 	if err == nil {
 		t.Fatal("unexpected backend connection")
+	}
+}
+
+// --target-response-timeout bounds only the wait for response headers. A target
+// that computes for longer must still be served when the deadline is raised or
+// disabled; when it does fire, the aborted target request is what upstream logs
+// as a vanished client.
+func TestTargetResponseTimeoutBoundsHeaderWait(t *testing.T) {
+	const delay = 300 * time.Millisecond
+	newBackend := func(aborted *atomic.Bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				aborted.Store(true)
+				return
+			}
+			_, _ = io.WriteString(w, "eventually")
+		}))
+	}
+
+	t.Run("deadline aborts and cancels the target", func(t *testing.T) {
+		var aborted atomic.Bool
+		backend := newBackend(&aborted)
+		defer backend.Close()
+		var logs bytes.Buffer
+		proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second, 20*time.Millisecond)
+		proxy.ErrorLog = log.New(&logs, "", 0)
+		defer transport.CloseIdleConnections()
+		result := httptest.NewRecorder()
+		proxy.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "http://public.example.com/", nil))
+		if result.Code != http.StatusBadGateway {
+			t.Fatalf("slow target status %d, want 502", result.Code)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for !aborted.Load() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if !aborted.Load() {
+			t.Fatal("target request was not cancelled when the header deadline fired")
+		}
+		if !strings.Contains(logs.String(), "timeout awaiting response headers") {
+			t.Errorf("proxy error log %q, want response-header timeout", logs.String())
+		}
+	})
+
+	t.Run("zero disables the deadline", func(t *testing.T) {
+		var aborted atomic.Bool
+		backend := newBackend(&aborted)
+		defer backend.Close()
+		proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second, 0)
+		defer transport.CloseIdleConnections()
+		result := httptest.NewRecorder()
+		proxy.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "http://public.example.com/", nil))
+		if result.Code != http.StatusOK {
+			t.Fatalf("slow target status %d, want 200", result.Code)
+		}
+		if body := result.Body.String(); body != "eventually" {
+			t.Fatalf("body %q", body)
+		}
+		if aborted.Load() {
+			t.Error("target request cancelled although the deadline is disabled")
+		}
+	})
+}
+
+// Once headers arrive nothing in the proxy bounds the body: no write deadline,
+// no per-stream deadline. A dribbling response must survive far longer than the
+// header deadline, otherwise slow downloads and streams would silently truncate.
+func TestTargetResponseBodyStreamsBeyondHeaderDeadline(t *testing.T) {
+	const chunks, gap = 20, 50 * time.Millisecond
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			t.Error("target has no Flusher")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		for range chunks {
+			if _, err := io.WriteString(w, "chunk;"); err != nil {
+				return
+			}
+			flusher.Flush()
+			time.Sleep(gap)
+		}
+	}))
+	defer backend.Close()
+	proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second, 10*time.Millisecond)
+	defer transport.CloseIdleConnections()
+	result := httptest.NewRecorder()
+	proxy.ServeHTTP(result, httptest.NewRequest(http.MethodGet, "http://public.example.com/", nil))
+	if result.Code != http.StatusOK {
+		t.Fatalf("streaming status %d, want 200", result.Code)
+	}
+	if body := result.Body.String(); body != strings.Repeat("chunk;", chunks) {
+		t.Fatalf("streamed body %q, want %d chunks", body, chunks)
 	}
 }

@@ -55,7 +55,7 @@ func TestEnforcedHeadersReachBackendAfterAuthentication(t *testing.T) {
 		_, _ = io.WriteString(w, "ok")
 	}))
 	defer backend.Close()
-	proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second)
+	proxy, transport := newHTTPProxy("tcp", []string{backend.Listener.Addr().String()}, time.Second, time.Minute)
 	defer transport.CloseIdleConnections()
 	enforceHeaders(proxy, http.Header{"Host": {"localhost"}, "X-Test": {"enforced"}, "Authorization": {"Bearer upstream"}, "X-Forwarded-For": {"configured"}})
 	auth, err := parseBasicAuth("user:secret")

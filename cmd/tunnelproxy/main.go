@@ -44,7 +44,7 @@ type config struct {
 	browse, accessLog, revealSymlinks                                                     bool
 	clientCertAuth                                                                        []string
 	clientCertAuthCA                                                                      string
-	setupTimeout, drainTimeout, dialTimeout                                               time.Duration
+	setupTimeout, drainTimeout, dialTimeout, headerTimeout                                time.Duration
 }
 
 // pflag requires a nonempty default to accept a bare string flag.
@@ -151,6 +151,7 @@ func newCommand(c *config, action func(config) error) *cobra.Command {
 				child.MarkFlagsOneRequired("target", "target-unix-socket")
 				_ = child.MarkFlagFilename("target-unix-socket")
 				serving.DurationVar(&c.dialTimeout, "target-timeout", 10*time.Second, "local target dial deadline")
+				serving.DurationVar(&c.headerTimeout, "target-response-timeout", 30*time.Second, "target response-header deadline; 0 disables")
 			}
 			serving.StringVarP(&c.mode, "mode", "m", "acme", "public mode: acme, private, byo, raw, http")
 			serving.StringVar(&c.cert, "cert", "", "public HTTPS certificate (PEM; byo mode)")
@@ -246,6 +247,10 @@ func validateConfig(c config) (config, error) {
 	}
 	if c.setupTimeout <= 0 || c.drainTimeout <= 0 || c.dialTimeout <= 0 {
 		return c, errors.New("timeouts must be positive")
+	}
+	// Zero is a deliberate "no response-header deadline"; negatives are a typo.
+	if c.headerTimeout < 0 {
+		return c, errors.New("--target-response-timeout must not be negative")
 	}
 	if c.state == "" {
 		dir, err := os.UserConfigDir()
@@ -667,7 +672,7 @@ func serveClientWithHandler(ctx context.Context, c config, client *tunnel.Client
 		}
 		return serveHTTP(ctx, client, l, handler, c.drainTimeout, c.mode == "http", out)
 	}
-	return forwardHTTP(ctx, client, l, network, addresses, c.dialTimeout, c.drainTimeout, c.mode == "http", auth, cookies, bearers, c.headers, out)
+	return forwardHTTP(ctx, client, l, network, addresses, c.dialTimeout, c.headerTimeout, c.drainTimeout, c.mode == "http", auth, cookies, bearers, c.headers, out)
 }
 
 type pair struct{ public, local net.Conn }

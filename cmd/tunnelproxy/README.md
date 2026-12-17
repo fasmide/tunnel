@@ -142,6 +142,31 @@ The socket must be accessible to the user running `tunnelproxy`.
 `--target-timeout` applies to socket dialing too. All serving modes support Unix
 sockets; in `raw` mode the upstream must speak TLS, just as with a TCP target.
 
+## Slow targets and response timeouts
+
+`--target-timeout` only covers connecting. Once connected, `--target-response-timeout`
+(default 30s) bounds how long the target may take to send **response headers**.
+When it fires, visitors get `502`, the proxy logs
+`http: proxy error: net/http: timeout awaiting response headers`, and the target
+sees its request cancelled — which upstreams often log as *client went away*.
+
+Reports, exports, inference, and other slow endpoints need a longer deadline.
+Use `0` to disable the deadline entirely:
+
+```sh
+./bin/tunnelproxy serve ... --target 127.0.0.1:8080 --target-response-timeout 5m
+./bin/tunnelproxy serve ... --target 127.0.0.1:8080 --target-response-timeout 0
+```
+
+This bounds the wait for headers, not the total request: streaming responses,
+long polls, and WebSocket relays are unaffected once headers arrive. Disabling
+it lets a wedged target hold proxy connections and tunnel streams until the
+visitor gives up or the proxy drains. `raw` mode has no such deadline because it
+relays bytes unchanged, and `file-serve` has no target at all.
+
+In `http` mode the daemon separately bounds one request/response exchange at
+2 minutes, so raising this flag past that has no effect there.
+
 ## Enforce upstream request headers
 
 Use dynamic `--header-<name>` flags on `serve` to set or override headers sent to
@@ -220,7 +245,8 @@ and wait for approval:
   same listener as reverse proxying. Linux argv credential redaction also applies.
 - Supports `acme` (default), `private`, `byo`, and `http`, with the existing TLS
   and graceful-shutdown options. `raw`, `--target`, `--target-unix-socket`, and
-  `--target-timeout` do not apply. HTTP mode retains the existing cleartext-auth warnings.
+  `--target-timeout`, and `--target-response-timeout` do not apply.
+  HTTP mode retains the existing cleartext-auth warnings.
 
 This is a static file server, not a Caddy configuration engine: it does not
 execute templates, provide SPA fallbacks, or support Caddyfile directives.
@@ -241,7 +267,9 @@ Outside HTTP mode, valid public HTTP requests redirect to HTTPS. TCP targets mus
 
 ## Reconnection, shutdown, and deployment
 
-Clients reconnect automatically, but interrupted requests are not replayed. On SIGINT/SIGTERM, the proxy stops accepting new traffic and lets active connections finish up to `--drain-timeout` (default 30s). `--setup-timeout` controls join/dial setup and `--target-timeout` controls local target dialing.
+Clients reconnect automatically, but interrupted requests are not replayed. On SIGINT/SIGTERM, the proxy stops accepting new traffic and lets active connections finish up to `--drain-timeout` (default 30s). `--setup-timeout` controls join/dial setup, `--target-timeout` controls local target dialing,
+and `--target-response-timeout` controls how long a target may take to
+answer.
 
 Keep state directories private and persistent.
 

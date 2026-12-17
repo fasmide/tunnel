@@ -18,13 +18,18 @@ import (
 // newHTTPProxy pins every backend dial to validated loopback addresses or a
 // Unix socket path. There is no environment proxy, DNS re-resolution, redirect
 // following, or backend HTTP/2 negotiation. Host is preserved for virtual hosts.
-func newHTTPProxy(network string, addresses []string, dialTimeout time.Duration) (*httputil.ReverseProxy, *http.Transport) {
+//
+// headerTimeout bounds how long the target may take to send response headers,
+// which is a stall timer, not a total request budget: streaming bodies and
+// WebSockets are unaffected once headers arrive. Zero disables it, for targets
+// that legitimately compute for minutes. Negative values are rejected upstream.
+func newHTTPProxy(network string, addresses []string, dialTimeout, headerTimeout time.Duration) (*httputil.ReverseProxy, *http.Transport) {
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dialBackend(ctx, network, addresses, dialTimeout)
 		},
 		MaxIdleConns: 128, MaxIdleConnsPerHost: 128, MaxConnsPerHost: 128,
-		IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: headerTimeout,
 		ExpectContinueTimeout: time.Second,
 	}
 	proxy := &httputil.ReverseProxy{Transport: transport, Rewrite: func(r *httputil.ProxyRequest) {
@@ -93,8 +98,8 @@ func (l oneShotListener) Accept() (net.Conn, error) {
 	return &oneShotConn{Conn: c, done: make(chan struct{})}, nil
 }
 
-func forwardHTTP(ctx context.Context, client *tunnel.Client, l net.Listener, network string, addresses []string, dialTimeout, drainTimeout time.Duration, plain bool, auth basicAuthList, cookies *cookieAuth, bearers bearerAuthList, headers http.Header, out io.Writer) error {
-	proxy, transport := newHTTPProxy(network, addresses, dialTimeout)
+func forwardHTTP(ctx context.Context, client *tunnel.Client, l net.Listener, network string, addresses []string, dialTimeout, headerTimeout, drainTimeout time.Duration, plain bool, auth basicAuthList, cookies *cookieAuth, bearers bearerAuthList, headers http.Header, out io.Writer) error {
+	proxy, transport := newHTTPProxy(network, addresses, dialTimeout, headerTimeout)
 	enforceHeaders(proxy, headers)
 	if cookies != nil {
 		proxy.ModifyResponse = func(r *http.Response) error { cookies.filterResponse(r); return nil }

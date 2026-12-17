@@ -43,6 +43,35 @@ func TestTargetSelectionCLI(t *testing.T) {
 	}
 }
 
+// The response-header deadline defaults to 30s, may be raised or disabled with
+// 0, and rejects negatives. Only reverse-proxy serving accepts it.
+func TestTargetResponseTimeoutCLI(t *testing.T) {
+	base := []string{"serve", "--server=tunnel.example.net", "--name=app.example.net", "--target=127.0.0.1:8080"}
+	c, err := parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.headerTimeout != 30*time.Second {
+		t.Fatalf("default header timeout %s, want 30s", c.headerTimeout)
+	}
+	for _, value := range []string{"0s", "10m", "1h30s"} {
+		c, err := parse(append(base, "--target-response-timeout="+value))
+		if err != nil {
+			t.Fatalf("%s: %v", value, err)
+		}
+		want, _ := time.ParseDuration(value)
+		if c.headerTimeout != want {
+			t.Fatalf("header timeout %s, want %s", c.headerTimeout, want)
+		}
+	}
+	if _, err := parse(append(base, "--target-response-timeout=-1s")); err == nil {
+		t.Fatal("accepted negative header timeout")
+	}
+	if _, err := parse([]string{"file-serve", "--server=tunnel.example.net", "--name=app.example.net", "--root=.", "--target-response-timeout=1m"}); err == nil {
+		t.Fatal("file-serve accepted a target response timeout")
+	}
+}
+
 func TestDialBackendFailures(t *testing.T) {
 	if conn, err := dialBackend(context.Background(), "tcp", nil, time.Second); err == nil || conn != nil {
 		t.Fatal("empty backend list accepted")
